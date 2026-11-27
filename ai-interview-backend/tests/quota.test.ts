@@ -179,7 +179,7 @@ describe('quota endpoint', () => {
 
   it('counts interviews created today before counters existed (rollout)', async () => {
     const { token, user } = await registerUser();
-    await InterviewSession.create(
+    await InterviewSession.insertMany(
       Array.from({ length: 4 }, () => ({ userId: user.id, config: { ...baseConfig }, maxQuestions: 6, durationMinutes: 15 })),
     );
     expect((await quota(token).expect(200)).body.quota).toMatchObject({ used: 4, remaining: 6 });

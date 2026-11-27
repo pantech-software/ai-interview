@@ -2,6 +2,7 @@ import type { Server as HttpServer } from 'node:http';
 import { createAdapter } from '@socket.io/redis-adapter';
 import { Redis } from 'ioredis';
 import { Server } from 'socket.io';
+import { logRedisConnection } from '../lib/kv.js';
 import { logger } from '../lib/logger.js';
 import { isObjectId } from '../lib/util.js';
 import { InterviewSession } from '../models/InterviewSession.js';
@@ -24,8 +25,8 @@ export function initSocket(httpServer: HttpServer, opts: { corsOrigins: string[]
     // Fan events out across multiple API instances.
     const pub = new Redis(opts.redisUrl);
     const sub = pub.duplicate();
-    pub.on('error', (err) => logger.error({ err }, 'socket redis pub error'));
-    sub.on('error', (err) => logger.error({ err }, 'socket redis sub error'));
+    logRedisConnection(pub, 'socket redis pub');
+    logRedisConnection(sub, 'socket redis sub');
     io.adapter(createAdapter(pub, sub));
   }
 

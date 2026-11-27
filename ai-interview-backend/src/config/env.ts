@@ -96,6 +96,15 @@ const EnvSchema = z.object({
 
 export type Env = z.infer<typeof EnvSchema>;
 
+function isLocalUrl(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.replace(/^\[|\]$/g, '');
+    return host === 'localhost' || host === '::1' || host.startsWith('127.');
+  } catch {
+    return false;
+  }
+}
+
 function load(): Env {
   const parsed = EnvSchema.safeParse(process.env);
   if (!parsed.success) {
@@ -108,6 +117,16 @@ function load(): Env {
       throw new Error('JWT secrets must be set in production');
     }
     if (!e.OPENROUTER_API_KEY) throw new Error('OPENROUTER_API_KEY is required in production');
+  }
+  // A localhost Redis URL copied from a local .env can never work on a hosted deploy (the
+  // container has no Redis): it only produces endless reconnect errors. Fall back to the
+  // in-memory store instead, and say so once.
+  const deployed = e.NODE_ENV === 'production' || process.env.RENDER === 'true';
+  if (deployed && e.REDIS_URL && isLocalUrl(e.REDIS_URL)) {
+    console.warn(
+      `[env] REDIS_URL points to this machine (${e.REDIS_URL}), but no Redis runs here: ignoring it and using the in-memory store (single instance only). Set REDIS_URL to your hosted Redis/Key Value internal URL, or remove it.`,
+    );
+    e.REDIS_URL = undefined;
   }
   if (e.NODE_ENV !== 'test') {
     if (!e.OPENROUTER_API_KEY) {

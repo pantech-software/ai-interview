@@ -19,6 +19,24 @@ export interface KVStore {
   close(): Promise<void>;
 }
 
+/**
+ * Logs a Redis outage once (with the error), then once more when the connection is back,
+ * instead of one error per reconnect attempt.
+ */
+export function logRedisConnection(client: Redis, label: string) {
+  let down = false;
+  client.on('error', (err) => {
+    if (down) return;
+    down = true;
+    logger.error({ err, label }, `${label}: connection failed; retrying in the background (further errors suppressed until it recovers)`);
+  });
+  client.on('ready', () => {
+    if (!down) return;
+    down = false;
+    logger.info({ label }, `${label}: connection restored`);
+  });
+}
+
 const RELEASE_SCRIPT =
   'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end';
 
@@ -27,7 +45,7 @@ export class RedisKV implements KVStore {
 
   static connect(url: string): RedisKV {
     const client = new Redis(url, { maxRetriesPerRequest: 2 });
-    client.on('error', (err) => logger.error({ err }, 'redis error'));
+    logRedisConnection(client, 'redis');
     return new RedisKV(client);
   }
 
