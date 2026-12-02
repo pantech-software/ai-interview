@@ -16,7 +16,7 @@ async function main() {
   const realtime = initSocket(httpServer, { corsOrigins: corsOrigins(), redisUrl: env.REDIS_URL });
 
   httpServer.listen(env.PORT, () => {
-    logger.info({ port: env.PORT, llm: 'openrouter', model: env.OPENROUTER_MODEL, tts: env.GEMINI_TTS_API_KEY ? `gemini ${env.GEMINI_TTS_MODEL} (${env.GEMINI_TTS_VOICE})` : 'not configured', images: env.IMAGE_GENERATION_ENABLED ? env.OPENROUTER_IMAGE_MODEL : 'disabled' }, 'API listening');
+    logger.info({ port: env.PORT, llm: 'openrouter', model: env.OPENROUTER_MODEL, tts: env.ELEVENLABS_API_KEY && env.ELEVENLABS_VOICE_ID ? `elevenlabs ${env.ELEVENLABS_MODEL_ID} (${env.ELEVENLABS_VOICE_ID})` : 'not configured', images: env.IMAGE_GENERATION_ENABLED ? env.OPENROUTER_IMAGE_MODEL : 'disabled' }, 'API listening');
   });
   await resumeInterruptedEvaluations();
 

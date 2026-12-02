@@ -13,7 +13,8 @@ import { OpenRouterProvider } from '../src/modules/ai/providers/openrouter.js';
 import { ProviderError } from '../src/modules/ai/providers/types.js';
 import { INTERVIEW_TYPE_INFO } from '../src/modules/engine/catalog.js';
 import { openRouterImageGenerator, parseDataUrl, setImageGenerator } from '../src/modules/images/images.service.js';
-import { GeminiTTSProvider, pcmToWav, setTTSProvider, toPlayableAudio, type TTSProvider } from '../src/modules/voice/tts.js';
+import { ElevenLabsTTSProvider, setTTSProvider, TTSError, type TTSProvider } from '../src/modules/voice/tts.js';
+import { ttsFailureReason, VOICE_TEST_TEXT } from '../src/modules/voice/voice.service.js';
 import { analysisJson, answer, api, bearer, createSession, guest, installScript, startSession, startedInterview } from './helpers.js';
 
 afterEach(() => {
@@ -182,76 +183,106 @@ describe('LLM provider and model (spec §1)', () => {
   });
 });
 
-describe('Gemini TTS voice configuration (spec §9)', () => {
-  it('reports a missing API key clearly and keeps the text interview available', async () => {
-    // Test env has no Gemini TTS key: derive status from env.
+describe('ElevenLabs TTS voice configuration (spec §9)', () => {
+  it('reports missing ElevenLabs credentials clearly and keeps the text interview available', async () => {
+    // Test env has no ElevenLabs key or voice: derive status from env.
     setTTSProvider(undefined);
     installScript();
     const { token, sessionId, first } = await startedInterview();
     const status = await api().get('/api/v1/voice/status').set(bearer(token)).expect(200);
-    expect(status.body.tts).toMatchObject({ available: false, provider: 'gemini', model: env.GEMINI_TTS_MODEL, voice: 'Kore' });
-    expect(status.body.tts.reason).toMatch(/GEMINI_TTS_API_KEY/);
+    expect(status.body.tts).toMatchObject({ available: false, provider: 'elevenlabs', model: 'eleven_multilingual_v2' });
+    expect(status.body.tts.reason).toMatch(/ELEVENLABS_API_KEY/);
     expect(status.body.stt).toEqual({ provider: 'browser', serverAvailable: false });
 
     const tts = await api().post('/api/v1/voice/tts').set(bearer(token)).send({ sessionId, messageId: first.id }).expect(503);
     expect(tts.body.error.code).toBe('TTS_NOT_CONFIGURED');
+    const test = await api().post('/api/v1/voice/test').set(bearer(token)).expect(200);
+    expect(test.body).toMatchObject({ ok: false, provider: 'elevenlabs', audio: null });
+    expect(test.body.reason).toMatch(/ELEVENLABS_API_KEY/);
     await answer(token, sessionId, first.id, 'Text answers still work.').expect(200);
   });
 
-  it('defaults to gemini-3.8-flash-lite-tts with the Kore voice', () => {
-    expect(env.GEMINI_TTS_MODEL).toBe('gemini-3.8-flash-lite-tts');
-    expect(env.GEMINI_TTS_VOICE).toBe('Kore');
+  it('defaults to the eleven_multilingual_v2 model', () => {
+    expect(env.ELEVENLABS_MODEL_ID).toBe('eleven_multilingual_v2');
   });
 
-  it('Gemini provider calls generateContent with the AUDIO modality and the configured prebuilt voice, key in a header', async () => {
-    const pcm = Buffer.alloc(4800, 1); // 0.1 s of 24 kHz mono 16-bit
-    const fetchMock = vi.fn(async () =>
-      Response.json({ candidates: [{ finishReason: 'STOP', content: { parts: [{ inlineData: { mimeType: 'audio/L16;codec=pcm;rate=24000', data: pcm.toString('base64') } }] } }] }),
-    );
+  it('ElevenLabs provider posts the exact text and model to the configured voice, key in a header, MP3 out', async () => {
+    const mp3 = Buffer.concat([Buffer.from('ID3'), Buffer.alloc(64, 1)]);
+    const fetchMock = vi.fn(async () => new Response(mp3, { status: 200, headers: { 'Content-Type': 'audio/mpeg' } }));
     vi.stubGlobal('fetch', fetchMock);
-    const out = await new GeminiTTSProvider('g-key', 'gemini-3.8-flash-lite-tts', 'Kore', 'https://gl.test').synthesize('Hello there', { signal: new AbortController().signal });
+    const out = await new ElevenLabsTTSProvider('el-key', 'voice123', 'eleven_multilingual_v2', 'https://el.test').synthesize('Hello there', { signal: new AbortController().signal });
 
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
-    expect(url).toBe('https://gl.test/v1beta/models/gemini-3.8-flash-lite-tts:generateContent');
-    expect(url).not.toContain('g-key');
-    expect((init.headers as Record<string, string>)['x-goog-api-key']).toBe('g-key');
-    expect(JSON.parse(init.body as string)).toEqual({
-      contents: [{ role: 'user', parts: [{ text: 'Hello there' }] }],
-      generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Kore' } } } },
-    });
-    expect(out.contentType).toBe('audio/wav');
-    expect(out.audio.subarray(0, 4).toString('ascii')).toBe('RIFF');
-    expect(out.audio.subarray(8, 12).toString('ascii')).toBe('WAVE');
-    expect(out.audio.readUInt32LE(24)).toBe(24000); // sample rate taken from the MIME type
-    expect(out.audio.length).toBe(44 + pcm.length);
+    expect(url).toBe('https://el.test/v1/text-to-speech/voice123?output_format=mp3_44100_128');
+    expect(url).not.toContain('el-key');
+    expect(init.method).toBe('POST');
+    expect((init.headers as Record<string, string>)['xi-api-key']).toBe('el-key');
+    expect(JSON.parse(init.body as string)).toEqual({ text: 'Hello there', model_id: 'eleven_multilingual_v2' });
+    expect(out.contentType).toBe('audio/mpeg');
+    expect(out.audio.equals(mp3)).toBe(true);
   });
 
-  it('maps Gemini errors: auth/model are permanent, 429/5xx and missing audio are retryable', async () => {
+  it('maps ElevenLabs errors: 401/402/403/404/422/quota are permanent; 429, 5xx and network are retryable', async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
-    const p = new GeminiTTSProvider('bad', 'm', 'Kore', 'https://gl.test');
+    const p = new ElevenLabsTTSProvider('bad', 'v', 'eleven_multilingual_v2', 'https://el.test');
     const signal = new AbortController().signal;
+    const err = (status: number, detail: unknown) => Response.json({ detail }, { status });
 
-    fetchMock.mockResolvedValueOnce(Response.json({ error: { code: 403, message: 'Permission denied', status: 'PERMISSION_DENIED' } }, { status: 403 }));
-    await expect(p.synthesize('x', { signal })).rejects.toMatchObject({ status: 403, retryable: false, providerCode: 'PERMISSION_DENIED' });
-    fetchMock.mockResolvedValueOnce(Response.json({ error: { code: 404, message: 'models/m is not found', status: 'NOT_FOUND' } }, { status: 404 }));
+    fetchMock.mockResolvedValueOnce(err(401, { status: 'invalid_api_key', message: 'Invalid API key' }));
+    await expect(p.synthesize('x', { signal })).rejects.toMatchObject({ status: 401, retryable: false, providerCode: 'invalid_api_key' });
+    fetchMock.mockResolvedValueOnce(err(401, { status: 'quota_exceeded', message: 'This request exceeds your quota' }));
+    await expect(p.synthesize('x', { signal })).rejects.toMatchObject({ status: 401, retryable: false, providerCode: 'quota_exceeded' });
+    fetchMock.mockResolvedValueOnce(err(402, { status: 'paid_plan_required', message: 'Free users cannot use library voices via the API' }));
+    await expect(p.synthesize('x', { signal })).rejects.toMatchObject({ status: 402, retryable: false, providerCode: 'paid_plan_required' });
+    fetchMock.mockResolvedValueOnce(err(403, { status: 'detected_unusual_activity', message: 'Unusual activity' }));
+    await expect(p.synthesize('x', { signal })).rejects.toMatchObject({ status: 403, retryable: false });
+    fetchMock.mockResolvedValueOnce(err(404, { status: 'voice_not_found', message: 'Voice not found' }));
     await expect(p.synthesize('x', { signal })).rejects.toMatchObject({ status: 404, retryable: false });
-    fetchMock.mockResolvedValueOnce(Response.json({ error: { code: 429, message: 'Quota', status: 'RESOURCE_EXHAUSTED' } }, { status: 429 }));
+    fetchMock.mockResolvedValueOnce(err(422, [{ loc: ['body', 'model_id'], msg: 'invalid model' }]));
+    await expect(p.synthesize('x', { signal })).rejects.toMatchObject({ status: 422, retryable: false, providerCode: 'validation_error' });
+    fetchMock.mockResolvedValueOnce(err(429, { status: 'too_many_concurrent_requests', message: 'busy' }));
     await expect(p.synthesize('x', { signal })).rejects.toMatchObject({ status: 429, retryable: true });
-    fetchMock.mockResolvedValueOnce(Response.json({ candidates: [{ finishReason: 'OTHER', content: { parts: [{ text: 'hm' }] } }] }));
-    await expect(p.synthesize('x', { signal })).rejects.toMatchObject({ retryable: true, providerCode: 'NO_AUDIO' });
+    fetchMock.mockResolvedValueOnce(new Response('oops', { status: 503 }));
+    await expect(p.synthesize('x', { signal })).rejects.toMatchObject({ status: 503, retryable: true });
     fetchMock.mockRejectedValueOnce(new TypeError('fetch failed'));
     await expect(p.synthesize('x', { signal })).rejects.toMatchObject({ retryable: true, providerCode: 'NETWORK' });
+    fetchMock.mockResolvedValueOnce(Response.json({ not: 'audio' }));
+    await expect(p.synthesize('x', { signal })).rejects.toMatchObject({ retryable: false, providerCode: 'BAD_AUDIO' });
   });
 
-  it('converts PCM to a valid WAV and rejects unplayable audio', () => {
-    const wav = pcmToWav(Buffer.alloc(8), 16000, 2);
-    expect(wav.readUInt16LE(22)).toBe(2);
-    expect(wav.readUInt32LE(28)).toBe(16000 * 4);
-    expect(wav.readUInt32LE(40)).toBe(8);
-    expect(toPlayableAudio(Buffer.from('ID3'), 'audio/mpeg')).toMatchObject({ contentType: 'audio/mpeg' });
-    expect(() => toPlayableAudio(Buffer.alloc(3), 'audio/L16;rate=24000')).toThrow(/truncated/);
-    expect(() => toPlayableAudio(Buffer.alloc(4), 'text/plain')).toThrow(/unsupported/);
+  it('explains each failure class separately', () => {
+    const r = (status: number | undefined, code?: string) => ttsFailureReason(new TTSError('e', false, status, code));
+    expect(r(401, 'invalid_api_key')).toMatch(/rejected the API key/);
+    expect(r(401, 'missing_permissions')).toMatch(/Text to Speech permission/);
+    expect(r(401, 'quota_exceeded')).toMatch(/character quota/);
+    expect(r(402, 'paid_plan_required')).toMatch(/requires a paid plan/);
+    expect(r(403, 'detected_unusual_activity')).toMatch(/disabled free-tier/);
+    expect(r(404, 'voice_not_found')).toMatch(/ELEVENLABS_VOICE_ID/);
+    expect(r(422, 'validation_error')).toMatch(/invalid \(422\)/);
+    expect(r(429, 'too_many_concurrent_requests')).toMatch(/simultaneous/);
+    expect(r(undefined, 'NETWORK')).toMatch(/could not reach ElevenLabs/);
+    expect(r(undefined, 'TIMEOUT')).toMatch(/did not respond within/);
+  });
+
+  it('voice test endpoint synthesises fixed text and returns playable audio, never the key', async () => {
+    installScript();
+    const mp3 = Buffer.concat([Buffer.from('ID3'), Buffer.alloc(32, 2)]);
+    const seen: string[] = [];
+    setTTSProvider({
+      name: 'elevenlabs',
+      async synthesize(text) {
+        seen.push(text);
+        return { audio: mp3, contentType: 'audio/mpeg' };
+      },
+    });
+    const { token } = await startedInterview();
+    const r = await api().post('/api/v1/voice/test').set(bearer(token)).expect(200);
+    expect(r.body).toMatchObject({ ok: true, provider: 'elevenlabs', reason: null, audio: { contentType: 'audio/mpeg', bytes: mp3.length } });
+    expect(Buffer.from(r.body.audio.base64, 'base64').equals(mp3)).toBe(true);
+    expect(r.body.checks.find((c: { name: string }) => c.name === 'synthesis').ok).toBe(true);
+    expect(seen).toEqual([VOICE_TEST_TEXT]);
+    expect(JSON.stringify(r.body)).not.toMatch(/xi-api-key/i);
   });
 
   it('concurrent TTS requests for the same message share one provider call (duplicate audio prevention)', async () => {

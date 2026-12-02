@@ -231,8 +231,20 @@ export interface UserStats {
 }
 
 export interface VoiceStatus {
-  tts: { available: boolean; provider: "gemini"; model: string; voice: string; reason: string | null };
+  tts: { available: boolean; provider: "elevenlabs"; model: string; voice: string; reason: string | null };
   stt: { provider: "browser"; serverAvailable: boolean };
+}
+
+/** POST /voice/test: real ElevenLabs check of the server's key, voice and model. */
+export interface VoiceTestResult {
+  ok: boolean;
+  provider: "elevenlabs";
+  model: string;
+  voice: string;
+  /** ok null = not checked (the key lacks the read permission for it). */
+  checks: { name: "api_key" | "voice" | "model" | "synthesis"; ok: boolean | null; detail: string }[];
+  reason: string | null;
+  audio: { base64: string; contentType: string; bytes: number; latencyMs: number } | null;
 }
 
 export interface ImageStatus {

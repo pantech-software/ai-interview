@@ -21,7 +21,8 @@ export default defineConfig({
       RATE_LIMIT_AUTH_MAX: '100000',
       // Tests must never reach real providers or depend on a developer's .env secrets.
       OPENROUTER_API_KEY: '',
-      GEMINI_TTS_API_KEY: '',
+      ELEVENLABS_API_KEY: '',
+      ELEVENLABS_VOICE_ID: '',
     },
   },
 });

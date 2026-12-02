@@ -175,7 +175,7 @@ describe("autoplay restrictions", () => {
   });
 
   it("passes the TTS error through so the UI can explain it", async () => {
-    const err = new Error("Gemini rejected the API key");
+    const err = new Error("ElevenLabs rejected the API key");
     const vp = new VoicePlayback({ fetchAudio: async () => Promise.reject(err), createObjectURL: () => "u", revokeObjectURL: () => {} });
     await expect(vp.play("m1")).resolves.toEqual({ ok: false, reason: "fetch_failed", error: err });
   });

@@ -57,7 +57,7 @@ function makeWorld(opts: { blockAutoplay?: () => boolean; ttsFails?: boolean } =
     controller: new VoicePlayback({
       fetchAudio: async (mid) => {
         ttsCalls.push(mid);
-        if (opts.ttsFails) throw new ApiError({ status: 503, code: "TTS_UNAVAILABLE", message: "Gemini TTS rate limit or quota reached.", retryable: false });
+        if (opts.ttsFails) throw new ApiError({ status: 503, code: "TTS_UNAVAILABLE", message: "ElevenLabs rate limit reached (429).", retryable: false });
         return new Blob(["mp3"]);
       },
       createAudio: (url) => new FakeAudio(url, opts.blockAutoplay?.() ?? false),
@@ -255,7 +255,7 @@ describe("hands-free voice interview", () => {
     expect(FakeRecognition.instances).toHaveLength(1);
   });
 
-  it("continues in text + listening when Gemini TTS fails, and reports why", async () => {
+  it("continues in text + listening when ElevenLabs TTS fails, and reports why", async () => {
     const w = makeWorld({ ttsFails: true });
     const q1 = q("q1", 1);
     const { result, rerender } = renderHook((p: UseConversationArgs) => useConversation(p), {
@@ -263,7 +263,7 @@ describe("hands-free voice interview", () => {
     });
     rerender(argsFor(w, asked([q1])));
     await flush();
-    expect(w.voiceFailures).toEqual(["Gemini TTS rate limit or quota reached."]);
+    expect(w.voiceFailures).toEqual(["ElevenLabs rate limit reached (429)."]);
     expect(result.current.phase).toBe("LISTENING");
     expect(FakeRecognition.instances).toHaveLength(1);
   });

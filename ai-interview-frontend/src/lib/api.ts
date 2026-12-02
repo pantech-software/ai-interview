@@ -20,6 +20,7 @@ import type {
   UserPreferences,
   UserStats,
   VoiceStatus,
+  VoiceTestResult,
 } from "./types";
 
 export const apiClient = new ApiClient({
@@ -139,9 +140,11 @@ export const api = {
     blob("/voice/tts", {
       method: "POST",
       body: { sessionId, messageId },
-      headers: { Accept: "audio/wav, audio/*" },
+      headers: { Accept: "audio/mpeg, audio/*" },
       signal,
     }),
+  /** Real ElevenLabs test with fixed server-side text; returns diagnostics and the audio. */
+  testVoice: () => json<VoiceTestResult>("/voice/test", { method: "POST", body: {} }),
 
   // Images (optional avatar)
   imageStatus: () => json<ImageStatus>("/images/status"),

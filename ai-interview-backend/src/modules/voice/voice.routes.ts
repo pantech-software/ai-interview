@@ -6,7 +6,7 @@ import { isObjectId } from '../../lib/util.js';
 import { auth, parse, rateLimit, requireAuth } from '../../middleware/index.js';
 import { recordUsage } from '../usage/usage.service.js';
 import { getSTTProvider } from './stt.js';
-import { speechForMessage, voiceStatus } from './voice.service.js';
+import { speechForMessage, testVoice, voiceStatus } from './voice.service.js';
 
 const TtsSchema = z.object({
   sessionId: z.string().refine(isObjectId, 'Invalid sessionId'),
@@ -34,8 +34,19 @@ voiceRouter.post('/tts', ttsLimiter, async (req, res) => {
   // Measured TTS latency, visible in browser devtools (Server-Timing) and to API clients.
   res.setHeader('X-TTS-Latency-Ms', String(audio.latencyMs));
   res.setHeader('X-TTS-Cache', audio.cached ? 'hit' : 'miss');
-  res.setHeader('Server-Timing', `tts;dur=${audio.latencyMs};desc="${audio.cached ? 'cache' : 'gemini'}"`);
+  res.setHeader('Server-Timing', `tts;dur=${audio.latencyMs};desc="${audio.cached ? 'cache' : 'elevenlabs'}"`);
   res.end(audio.audio);
+});
+
+/**
+ * Voice test: checks the ElevenLabs key, voice and model, and makes one real synthesis request
+ * with fixed server-side text. Returns diagnostics plus the audio (base64) for the browser to
+ * play. Always 200: the result says what failed. The API key is never part of the response.
+ */
+const voiceTestLimiter = rateLimit({ name: 'voice-test', max: 5, windowSeconds: env.RATE_LIMIT_WINDOW_SECONDS });
+voiceRouter.post('/test', voiceTestLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(await testVoice(auth(req).userId));
 });
 
 voiceRouter.post(

@@ -97,12 +97,12 @@ describe("api endpoint contract", () => {
 
   it("maps a TTS configuration error to an ApiError with the server's reason", async () => {
     stubFetch(() =>
-      respond(503, { error: { code: "TTS_NOT_CONFIGURED", message: "GEMINI_TTS_API_KEY is not configured" } }),
+      respond(503, { error: { code: "TTS_NOT_CONFIGURED", message: "ELEVENLABS_API_KEY is not configured" } }),
     );
     const err = (await api.tts("s1", "m1").catch((e) => e)) as ApiError;
     expect(err).toBeInstanceOf(ApiError);
     expect(err.code).toBe("TTS_NOT_CONFIGURED");
-    expect(err.message).toContain("GEMINI_TTS_API_KEY");
+    expect(err.message).toContain("ELEVENLABS_API_KEY");
   });
 
   it("returns pending while the report is being generated", async () => {

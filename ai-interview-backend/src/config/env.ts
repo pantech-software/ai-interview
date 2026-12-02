@@ -46,12 +46,12 @@ const EnvSchema = z.object({
   LLM_EVALUATION_REASONING_EFFORT: z.enum(['default', 'minimal', 'low', 'medium', 'high']).default('default'),
   IMAGE_TIMEOUT_MS: z.coerce.number().int().positive().default(90000),
 
-  // ---- Google Gemini TTS (the only TTS provider; Gemini Developer API, called directly) ----
-  GEMINI_TTS_API_KEY: optionalString,
-  GEMINI_TTS_MODEL: z.string().trim().min(1).default('gemini-3.8-flash-lite-tts'),
-  /** Gemini prebuilt voice name. Always used as configured; there is no fallback voice. */
-  GEMINI_TTS_VOICE: z.string().trim().min(1).default('Kore'),
-  GEMINI_TTS_BASE_URL: z.string().url().default('https://generativelanguage.googleapis.com'),
+  // ---- ElevenLabs TTS (the only interviewer voice provider) ----
+  ELEVENLABS_API_KEY: optionalString,
+  /** A voice the ElevenLabs account may use through the API. Always used as configured; no fallback voice. */
+  ELEVENLABS_VOICE_ID: optionalString,
+  ELEVENLABS_MODEL_ID: z.string().trim().min(1).default('eleven_multilingual_v2'),
+  ELEVENLABS_BASE_URL: z.string().url().default('https://api.elevenlabs.io'),
   /** Per attempt (one retry on transient errors). */
   TTS_TIMEOUT_MS: z.coerce.number().int().positive().default(30000),
 
@@ -132,8 +132,8 @@ function load(): Env {
     if (!e.OPENROUTER_API_KEY) {
       console.warn('[env] OPENROUTER_API_KEY is not set: interview AI calls will fail with AI_PROVIDER_ERROR until it is configured.');
     }
-    if (!e.GEMINI_TTS_API_KEY) {
-      console.warn('[env] GEMINI_TTS_API_KEY is not set: voice output is disabled; text interviews still work.');
+    if (!e.ELEVENLABS_API_KEY || !e.ELEVENLABS_VOICE_ID) {
+      console.warn('[env] ELEVENLABS_API_KEY / ELEVENLABS_VOICE_ID not set: voice output is disabled; text interviews still work.');
     }
   }
   return e;

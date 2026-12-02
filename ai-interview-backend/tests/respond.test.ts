@@ -201,7 +201,7 @@ describe('latency settings', () => {
   });
 });
 
-describe('Gemini TTS failures are explained and reported in voice status', () => {
+describe('ElevenLabs TTS failures are explained and reported in voice status', () => {
   class FailingTTS implements TTSProvider {
     readonly name = 'failing';
     calls = 0;
@@ -209,31 +209,31 @@ describe('Gemini TTS failures are explained and reported in voice status', () =>
     async synthesize() {
       this.calls++;
       if (this.fail) throw this.fail;
-      return { audio: Buffer.from('RIFF....WAVE'), contentType: 'audio/wav' };
+      return { audio: Buffer.from('ID3....'), contentType: 'audio/mpeg' };
     }
   }
 
-  it('maps an unknown model (404) to a clear reason, marks voice unavailable, and the text interview continues', async () => {
+  it('maps a restricted voice (402 paid_plan_required) to a clear reason, marks voice unavailable, and the text interview continues', async () => {
     installScript();
-    const tts = new FailingTTS(new TTSError('Gemini TTS error 404', false, 404, 'NOT_FOUND'));
+    const tts = new FailingTTS(new TTSError('ElevenLabs error 402', false, 402, 'paid_plan_required'));
     setTTSProvider(tts);
     const { token, sessionId, first } = await startedInterview();
     const r = await api().post('/api/v1/voice/tts').set(bearer(token)).send({ sessionId, messageId: first.id }).expect(503);
     expect(r.body.error.code).toBe('TTS_UNAVAILABLE');
-    expect(r.body.error.message).toMatch(/GEMINI_TTS_MODEL/);
+    expect(r.body.error.message).toMatch(/requires a paid plan/);
     expect(r.body.error.message).not.toMatch(/temporarily/);
     expect(tts.calls).toBe(1); // non-retryable: not retried
 
     const status = await api().get('/api/v1/voice/status').set(bearer(token)).expect(200);
     expect(status.body.tts).toMatchObject({ available: false });
-    expect(status.body.tts.reason).toMatch(/404/);
+    expect(status.body.tts.reason).toMatch(/402 paid_plan_required/);
 
     // "Retry voice" really calls the provider again; once it succeeds, status recovers.
     await api().post('/api/v1/voice/tts').set(bearer(token)).send({ sessionId, messageId: first.id }).expect(503);
     expect(tts.calls).toBe(2);
     tts.fail = null;
     const ok = await api().post('/api/v1/voice/tts').set(bearer(token)).send({ sessionId, messageId: first.id }).expect(200);
-    expect(ok.headers['content-type']).toMatch(/audio\/wav/);
+    expect(ok.headers['content-type']).toMatch(/audio\/mpeg/);
     expect(ok.headers['x-tts-cache']).toBe('miss');
     expect(Number(ok.headers['x-tts-latency-ms'])).toBeGreaterThanOrEqual(0);
     expect(ok.headers['server-timing']).toMatch(/^tts;dur=\d+/);
@@ -244,10 +244,10 @@ describe('Gemini TTS failures are explained and reported in voice status', () =>
 
   it('reports a rejected API key precisely', async () => {
     installScript();
-    setTTSProvider(new FailingTTS(new TTSError('Gemini TTS error 403', false, 403, 'PERMISSION_DENIED')));
+    setTTSProvider(new FailingTTS(new TTSError('ElevenLabs error 401', false, 401, 'invalid_api_key')));
     const { token, sessionId, first } = await startedInterview();
     const r = await api().post('/api/v1/voice/tts').set(bearer(token)).send({ sessionId, messageId: first.id }).expect(503);
-    expect(r.body.error.message).toMatch(/GEMINI_TTS_API_KEY/);
+    expect(r.body.error.message).toMatch(/ELEVENLABS_API_KEY/);
   });
 
   it('reports a timeout with the configured limit', async () => {
@@ -261,7 +261,7 @@ describe('Gemini TTS failures are explained and reported in voice status', () =>
 
   it('keeps transient failures retryable and does not block voice', async () => {
     installScript();
-    const tts = new FailingTTS(new TTSError('Gemini TTS error 503', true, 503));
+    const tts = new FailingTTS(new TTSError('ElevenLabs error 503', true, 503));
     setTTSProvider(tts);
     const { token, sessionId, first } = await startedInterview();
     const r = await api().post('/api/v1/voice/tts').set(bearer(token)).send({ sessionId, messageId: first.id }).expect(503);

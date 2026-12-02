@@ -8,7 +8,7 @@ import { Alert, Badge, Button, Card, Field, Input, PageHeader, Select } from "@/
 import { qk, useAvatarUrl, useImageStatus, useInterviewOptions, useVoiceStatus } from "@/hooks/queries";
 import { api } from "@/lib/api";
 import { errorMessage, fieldErrors } from "@/lib/errors";
-import type { InputMode, LanguageCode, User, UserPreferences } from "@/lib/types";
+import type { InputMode, LanguageCode, User, UserPreferences, VoiceTestResult } from "@/lib/types";
 import { useAuthStore } from "@/stores/auth";
 
 function PreferencesForm({ user }: { user: User }) {
@@ -86,6 +86,81 @@ function PreferencesForm({ user }: { user: User }) {
   );
 }
 
+const CHECK_LABELS: Record<VoiceTestResult["checks"][number]["name"], string> = {
+  api_key: "API key",
+  voice: "Voice access",
+  model: "Model",
+  synthesis: "Audio generation",
+};
+
+/**
+ * Runs the server's real ElevenLabs voice test and plays the returned audio. Playback happens
+ * inside the click handler's async chain, which browsers accept as a user gesture.
+ */
+function VoiceTest() {
+  const qc = useQueryClient();
+  const [playback, setPlayback] = useState<"idle" | "playing" | "played" | "failed">("idle");
+  const test = useMutation({
+    mutationFn: api.testVoice,
+    onSuccess: async (r) => {
+      void qc.invalidateQueries({ queryKey: qk.voiceStatus });
+      if (!r.audio) return;
+      const audio = new Audio(`data:${r.audio.contentType};base64,${r.audio.base64}`);
+      audio.onended = () => setPlayback("played");
+      audio.onerror = () => setPlayback("failed");
+      setPlayback("playing");
+      try {
+        await audio.play();
+      } catch {
+        setPlayback("failed");
+      }
+    },
+  });
+  const r = test.data;
+  return (
+    <div className="flex flex-col gap-2 rounded-md border border-line p-3" data-testid="voice-test">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="mr-auto text-sm">Test the interviewer voice</span>
+        <Button
+          type="button"
+          variant="secondary"
+          loading={test.isPending}
+          onClick={() => {
+            setPlayback("idle");
+            test.mutate();
+          }}
+        >
+          {r ? "Retry voice" : "Test voice"}
+        </Button>
+      </div>
+      {test.isError && <Alert>{errorMessage(test.error, "The voice test could not run.")}</Alert>}
+      {r && (
+        <ul className="flex flex-col gap-1 text-xs">
+          {r.checks.map((c) => (
+            <li key={c.name}>
+              <span className={c.ok === true ? "text-success" : c.ok === false ? "text-warning" : "text-muted"}>
+                {c.ok === true ? "✓" : c.ok === false ? "✗" : "–"} {CHECK_LABELS[c.name]}:
+              </span>{" "}
+              <span className="text-muted">{c.detail}</span>
+            </li>
+          ))}
+          {r.audio && (
+            <li>
+              <span className={playback === "failed" ? "text-warning" : playback === "played" ? "text-success" : "text-muted"}>
+                {playback === "failed" ? "✗" : playback === "played" ? "✓" : "…"} Browser playback:
+              </span>{" "}
+              <span className="text-muted">
+                {playback === "playing" ? "playing…" : playback === "played" ? "played to the end." : playback === "failed" ? "this browser could not play the audio." : ""}
+              </span>
+            </li>
+          )}
+          {!r.ok && r.reason && <li className="text-warning">{r.reason}</li>}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 function VoiceStatusCard() {
   const status = useVoiceStatus();
   const [speechSupported, setSpeechSupported] = useState(false);
@@ -102,7 +177,7 @@ function VoiceStatusCard() {
       <dl className="flex flex-col gap-3 text-sm">
         <div className="flex flex-wrap items-center gap-2">
           <dt className="mr-auto">
-            Interviewer voice{status.data ? ` (Gemini · ${status.data.tts.voice})` : ""}
+            Interviewer voice{status.data ? ` (ElevenLabs · ${status.data.tts.voice || "no voice set"})` : ""}
           </dt>
           <dd>
             {status.data ? (
@@ -117,6 +192,8 @@ function VoiceStatusCard() {
         {status.data && !status.data.tts.available && status.data.tts.reason && (
           <p className="text-xs text-muted">{status.data.tts.reason} Interviews still work in text.</p>
         )}
+        <VoiceTest />
+
         <div className="flex flex-wrap items-center gap-2">
           <dt className="mr-auto">Speech input (this browser)</dt>
           <dd>

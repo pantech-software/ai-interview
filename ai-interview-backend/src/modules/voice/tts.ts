@@ -1,8 +1,8 @@
 /**
- * Text-to-speech. Google Gemini TTS (Gemini Developer API, `generateContent` with an AUDIO
- * response modality) is the only provider. The interview engine never depends on this; the
- * voice service only ever synthesises the stored, authoritative content of an interviewer
- * message. The configured prebuilt voice is always used: there is no fallback voice.
+ * Text-to-speech. ElevenLabs (`POST /v1/text-to-speech/{voice_id}`) is the only provider. The
+ * interview engine never depends on this; the voice service only ever synthesises the stored,
+ * authoritative content of an interviewer message. The configured voice is always used: there
+ * is no fallback voice and no fallback provider (no other TTS service, no browser speech).
  */
 import { env } from '../../config/env.js';
 
@@ -21,7 +21,10 @@ export class TTSError extends Error {
     message: string,
     public readonly retryable: boolean,
     public readonly status?: number,
-    /** Google RPC status, e.g. "PERMISSION_DENIED", "RESOURCE_EXHAUSTED", or "NO_AUDIO". */
+    /**
+     * ElevenLabs `detail.status` (e.g. "invalid_api_key", "paid_plan_required", "quota_exceeded",
+     * "voice_not_found", "missing_permissions") or a local code: TIMEOUT, NETWORK, BAD_AUDIO.
+     */
     public readonly providerCode?: string,
   ) {
     super(message);
@@ -29,9 +32,10 @@ export class TTSError extends Error {
 }
 
 /**
- * Last configuration-level TTS failure (bad key, model or voice). While set, voice status
- * reports voice as unavailable with the real reason, so clients stop requesting audio for every
- * message. It expires so a fixed configuration is picked up without a restart.
+ * Last configuration-level TTS failure (bad key, restricted voice, plan or quota). While set,
+ * voice status reports voice as unavailable with the real reason, so clients stop requesting
+ * audio for every message (a voice that needs a paid plan is not retried on every question).
+ * It expires so a fixed configuration is picked up without a restart.
  */
 const BLOCK_TTL_MS = 10 * 60 * 1000;
 let blocked: { reason: string; until: number } | null = null;
@@ -49,7 +53,7 @@ function activeBlock() {
 
 export interface TTSStatus {
   available: boolean;
-  provider: 'gemini';
+  provider: 'elevenlabs';
   model: string;
   voice: string;
   reason: string | null;
@@ -57,20 +61,22 @@ export interface TTSStatus {
 
 /**
  * Explains whether voice output can work. `ignoreBlock`: report configuration only, ignoring a
- * recent provider failure (used when actually synthesising, so a retry really calls Gemini).
+ * recent provider failure (used for an explicit "Retry voice" / voice test, so it really calls
+ * ElevenLabs).
  */
 export function ttsConfigStatus(opts: { ignoreBlock?: boolean } = {}): TTSStatus {
-  const base = { provider: 'gemini' as const, model: env.GEMINI_TTS_MODEL, voice: env.GEMINI_TTS_VOICE };
+  const base = { provider: 'elevenlabs' as const, model: env.ELEVENLABS_MODEL_ID, voice: env.ELEVENLABS_VOICE_ID ?? '' };
   const block = opts.ignoreBlock ? null : activeBlock();
   if (providerOverride !== undefined) {
     if (!providerOverride) return { ...base, available: false, reason: 'Voice output is disabled.' };
     return block ? { ...base, available: false, reason: block.reason } : { ...base, available: true, reason: null };
   }
-  if (!env.GEMINI_TTS_API_KEY) {
+  const missing = [!env.ELEVENLABS_API_KEY && 'ELEVENLABS_API_KEY', !env.ELEVENLABS_VOICE_ID && 'ELEVENLABS_VOICE_ID'].filter(Boolean);
+  if (missing.length) {
     return {
       ...base,
       available: false,
-      reason: 'GEMINI_TTS_API_KEY is not configured on the server. The interview continues in text.',
+      reason: `${missing.join(' and ')} ${missing.length > 1 ? 'are' : 'is'} not configured on the server. The interview continues in text.`,
     };
   }
   if (block) return { ...base, available: false, reason: block.reason };
@@ -78,130 +84,101 @@ export function ttsConfigStatus(opts: { ignoreBlock?: boolean } = {}): TTSStatus
 }
 
 // ---------------------------------------------------------------------------------------------
-// Audio conversion. Gemini TTS returns raw signed 16-bit little-endian PCM
-// (mimeType "audio/L16;codec=pcm;rate=24000"), which browsers cannot play. It is wrapped in a
-// RIFF/WAVE header, which every browser's <audio> element plays natively.
+// ElevenLabs API
 // ---------------------------------------------------------------------------------------------
 
-/** Parses "audio/L16;codec=pcm;rate=24000" style MIME parameters. */
-function mimeParams(mimeType: string) {
-  const [type, ...rest] = mimeType.split(';').map((s) => s.trim());
-  const params: Record<string, string> = {};
-  for (const p of rest) {
-    const [k, v] = p.split('=');
-    if (k && v) params[k.trim().toLowerCase()] = v.trim();
-  }
-  return { type: (type ?? '').toLowerCase(), params };
-}
+/** MP3 at 44.1 kHz / 128 kbps: available on every plan (192 kbps needs Creator+), plays in every browser. */
+export const ELEVENLABS_OUTPUT_FORMAT = 'mp3_44100_128';
 
-export function pcmToWav(pcm: Buffer, sampleRate: number, channels = 1, bitsPerSample = 16): Buffer {
-  const blockAlign = (channels * bitsPerSample) / 8;
-  const header = Buffer.alloc(44);
-  header.write('RIFF', 0, 'ascii');
-  header.writeUInt32LE(36 + pcm.length, 4);
-  header.write('WAVE', 8, 'ascii');
-  header.write('fmt ', 12, 'ascii');
-  header.writeUInt32LE(16, 16); // PCM fmt chunk size
-  header.writeUInt16LE(1, 20); // audio format: PCM
-  header.writeUInt16LE(channels, 22);
-  header.writeUInt32LE(sampleRate, 24);
-  header.writeUInt32LE(sampleRate * blockAlign, 28); // byte rate
-  header.writeUInt16LE(blockAlign, 32);
-  header.writeUInt16LE(bitsPerSample, 34);
-  header.write('data', 36, 'ascii');
-  header.writeUInt32LE(pcm.length, 40);
-  return Buffer.concat([header, pcm]);
-}
-
-/** Converts Gemini's inline audio into a browser-playable format, or throws a TTSError. */
-export function toPlayableAudio(data: Buffer, mimeType: string): TTSResult {
-  const { type, params } = mimeParams(mimeType || 'audio/L16;rate=24000');
-  if (type === 'audio/l16' || type === 'audio/pcm') {
-    const rate = Number(params.rate ?? 24000);
-    const channels = Number(params.channels ?? 1);
-    if (!Number.isInteger(rate) || rate <= 0 || !Number.isInteger(channels) || channels <= 0) {
-      throw new TTSError(`Gemini returned audio with an unusable format (${mimeType})`, false, undefined, 'BAD_AUDIO');
+/** Parses an ElevenLabs error body: `{detail: {status, message}}`, `{detail: [{msg}]}` (422) or `{detail: "..."}`. */
+export function parseElevenLabsError(body: string): { code?: string; message: string } {
+  try {
+    const detail = (JSON.parse(body) as { detail?: unknown }).detail;
+    if (typeof detail === 'string') return { message: detail };
+    if (Array.isArray(detail)) {
+      const msgs = detail.map((d) => {
+        const o = d as { loc?: unknown[]; msg?: string };
+        return `${Array.isArray(o.loc) ? o.loc.join('.') + ': ' : ''}${o.msg ?? JSON.stringify(d)}`;
+      });
+      return { code: 'validation_error', message: msgs.join('; ') };
     }
-    if (data.length === 0 || data.length % (2 * channels) !== 0) {
-      throw new TTSError(`Gemini returned truncated PCM audio (${data.length} bytes)`, true, undefined, 'BAD_AUDIO');
+    if (detail && typeof detail === 'object') {
+      const o = detail as { status?: string; code?: string; message?: string };
+      return { code: o.status ?? o.code, message: o.message ?? JSON.stringify(detail) };
     }
-    return { audio: pcmToWav(data, rate, channels), contentType: 'audio/wav' };
+  } catch {
+    /* non-JSON error body */
   }
-  if (['audio/wav', 'audio/x-wav', 'audio/mpeg', 'audio/mp3', 'audio/ogg', 'audio/webm'].includes(type)) {
-    return { audio: data, contentType: type === 'audio/mp3' ? 'audio/mpeg' : type };
-  }
-  throw new TTSError(`Gemini returned an unsupported audio format (${mimeType})`, false, undefined, 'BAD_AUDIO');
+  return { message: body || '(empty response body)' };
 }
 
-// ---------------------------------------------------------------------------------------------
-
-interface GeminiResponse {
-  candidates?: Array<{
-    finishReason?: string;
-    content?: { parts?: Array<{ text?: string; inlineData?: { mimeType?: string; data?: string } }> };
-  }>;
-  promptFeedback?: { blockReason?: string };
+/**
+ * Only throttling, server errors, timeouts and network failures are transient. 401/402/403/404/422
+ * and quota errors are configuration or account problems: retrying them only wastes requests.
+ */
+function isRetryable(status: number, code?: string) {
+  if (code === 'quota_exceeded') return false;
+  return status === 429 || status >= 500;
 }
 
-export class GeminiTTSProvider implements TTSProvider {
-  readonly name = 'gemini';
+export async function elevenLabsFetch(
+  path: string,
+  init: { apiKey: string; signal: AbortSignal; method?: string; body?: unknown; baseUrl?: string },
+): Promise<Response> {
+  let res: Response;
+  try {
+    res = await fetch(`${init.baseUrl ?? env.ELEVENLABS_BASE_URL}${path}`, {
+      method: init.method ?? 'GET',
+      signal: init.signal,
+      // The key goes in a header, never the URL, so it cannot leak into logs.
+      headers: {
+        'xi-api-key': init.apiKey,
+        ...(init.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        Accept: path.startsWith('/v1/text-to-speech') ? 'audio/mpeg' : 'application/json',
+      },
+      body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+    });
+  } catch (err) {
+    throw init.signal.aborted
+      ? new TTSError('ElevenLabs request timed out', true, undefined, 'TIMEOUT')
+      : new TTSError(`ElevenLabs network error: ${(err as Error).message}`, true, undefined, 'NETWORK');
+  }
+  if (!res.ok) {
+    const body = (await res.text().catch(() => '')).slice(0, 800);
+    const { code, message } = parseElevenLabsError(body);
+    throw new TTSError(`ElevenLabs error ${res.status}${code ? ` (${code})` : ''}: ${message}`, isRetryable(res.status, code), res.status, code);
+  }
+  return res;
+}
+
+export class ElevenLabsTTSProvider implements TTSProvider {
+  readonly name = 'elevenlabs';
   constructor(
     private readonly apiKey: string,
-    private readonly model: string,
-    private readonly voice: string,
-    private readonly baseUrl: string = env.GEMINI_TTS_BASE_URL,
+    private readonly voiceId: string,
+    private readonly modelId: string,
+    private readonly baseUrl: string = env.ELEVENLABS_BASE_URL,
   ) {}
 
   async synthesize(text: string, opts: { signal: AbortSignal }): Promise<TTSResult> {
-    let res: Response;
+    const res = await elevenLabsFetch(
+      `/v1/text-to-speech/${encodeURIComponent(this.voiceId)}?output_format=${ELEVENLABS_OUTPUT_FORMAT}`,
+      { apiKey: this.apiKey, signal: opts.signal, method: 'POST', baseUrl: this.baseUrl, body: { text, model_id: this.modelId } },
+    );
+    let audio: Buffer;
     try {
-      res = await fetch(`${this.baseUrl}/v1beta/models/${encodeURIComponent(this.model)}:generateContent`, {
-        method: 'POST',
-        signal: opts.signal,
-        // The key goes in a header, never the URL, so it cannot leak into logs.
-        headers: { 'x-goog-api-key': this.apiKey, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ role: 'user', parts: [{ text }] }],
-          generationConfig: {
-            responseModalities: ['AUDIO'],
-            speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: this.voice } } },
-          },
-        }),
-      });
+      audio = Buffer.from(await res.arrayBuffer());
     } catch (err) {
-      throw new TTSError(opts.signal.aborted ? 'TTS request timed out' : `TTS network error: ${(err as Error).message}`, true, undefined, opts.signal.aborted ? 'TIMEOUT' : 'NETWORK');
+      throw opts.signal.aborted
+        ? new TTSError('ElevenLabs request timed out', true, undefined, 'TIMEOUT')
+        : new TTSError(`ElevenLabs audio download failed: ${(err as Error).message}`, true, undefined, 'NETWORK');
     }
-
-    if (!res.ok) {
-      const body = (await res.text().catch(() => '')).slice(0, 800);
-      let providerCode: string | undefined;
-      let message = body;
-      try {
-        const e = (JSON.parse(body) as { error?: { status?: string; message?: string } }).error;
-        providerCode = e?.status;
-        if (e?.message) message = e.message;
-      } catch {
-        /* non-JSON error body */
-      }
-      throw new TTSError(`Gemini TTS error ${res.status}: ${message}`, res.status === 429 || res.status >= 500, res.status, providerCode);
+    const contentType = (res.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+    if (!contentType.startsWith('audio/')) {
+      throw new TTSError(`ElevenLabs returned ${contentType || 'no content type'} instead of audio`, false, res.status, 'BAD_AUDIO');
     }
-
-    let json: GeminiResponse;
-    try {
-      json = (await res.json()) as GeminiResponse;
-    } catch (err) {
-      throw new TTSError(opts.signal.aborted ? 'TTS request timed out' : `Gemini TTS returned invalid JSON: ${(err as Error).message}`, true, undefined, opts.signal.aborted ? 'TIMEOUT' : 'BAD_RESPONSE');
-    }
-    if (json.promptFeedback?.blockReason) {
-      throw new TTSError(`Gemini TTS blocked the text (${json.promptFeedback.blockReason})`, false, 200, 'BLOCKED');
-    }
-    const candidate = json.candidates?.[0];
-    const part = candidate?.content?.parts?.find((p) => p.inlineData?.data);
-    if (!part?.inlineData?.data) {
-      // The TTS models occasionally answer with no audio; that is transient, so it is retried once.
-      throw new TTSError(`Gemini TTS returned no audio (finishReason: ${candidate?.finishReason ?? 'none'})`, true, 200, 'NO_AUDIO');
-    }
-    return toPlayableAudio(Buffer.from(part.inlineData.data, 'base64'), part.inlineData.mimeType ?? '');
+    if (audio.length === 0) throw new TTSError('ElevenLabs returned empty audio', true, res.status, 'BAD_AUDIO');
+    return { audio, contentType: contentType === 'audio/mp3' ? 'audio/mpeg' : contentType };
   }
 }
 
@@ -212,9 +189,10 @@ let envProvider: TTSProvider | null | undefined;
 export function getTTSProvider(): TTSProvider | null {
   if (providerOverride !== undefined) return providerOverride;
   if (envProvider === undefined) {
-    envProvider = env.GEMINI_TTS_API_KEY
-      ? new GeminiTTSProvider(env.GEMINI_TTS_API_KEY, env.GEMINI_TTS_MODEL, env.GEMINI_TTS_VOICE)
-      : null;
+    envProvider =
+      env.ELEVENLABS_API_KEY && env.ELEVENLABS_VOICE_ID
+        ? new ElevenLabsTTSProvider(env.ELEVENLABS_API_KEY, env.ELEVENLABS_VOICE_ID, env.ELEVENLABS_MODEL_ID)
+        : null;
   }
   return envProvider;
 }

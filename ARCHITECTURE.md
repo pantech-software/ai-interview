@@ -37,7 +37,7 @@ Local ports: backend `http://localhost:4000`, frontend `http://localhost:3001`
 5. **Fixed providers, no silent fallback.** OpenRouter (`OPENROUTER_MODEL`, default
    `google/gemini-3.8-flash`) is the only LLM provider at runtime. If it fails the request
    fails with a clear error; the platform never switches to another model or vendor.
-   Google Gemini TTS (Gemini Developer API, called directly) is the only TTS provider. Test doubles exist only inside the test suite.
+   ElevenLabs is the only TTS provider (no other TTS service, no browser speech synthesis). Test doubles exist only inside the test suite.
 
 ---
 
@@ -52,9 +52,9 @@ OPENROUTER_SITE_URL=http://localhost:3001
 OPENROUTER_IMAGE_MODEL=google/gemini-2.5-flash-image
 IMAGE_GENERATION_ENABLED=false
 
-GEMINI_TTS_API_KEY=
-GEMINI_TTS_MODEL=gemini-3.8-flash-lite-tts
-GEMINI_TTS_VOICE=Kore
+ELEVENLABS_API_KEY=
+ELEVENLABS_VOICE_ID=
+ELEVENLABS_MODEL_ID=eleven_multilingual_v2
 TTS_TIMEOUT_MS=30000
 ```
 
@@ -62,19 +62,26 @@ TTS_TIMEOUT_MS=30000
 |---|---|
 | Plan, greeting, answer analysis, follow-ups, closing, final evaluation | `OPENROUTER_MODEL` via OpenRouter chat completions (JSON mode, zod-validated) |
 | Optional interviewer-avatar generation | `OPENROUTER_IMAGE_MODEL` via OpenRouter chat completions with `modalities: ["image","text"]`; off unless `IMAGE_GENERATION_ENABLED=true` |
-| Interviewer voice | Gemini `POST /v1beta/models/{GEMINI_TTS_MODEL}:generateContent` with `responseModalities: ["AUDIO"]` and the `GEMINI_TTS_VOICE` prebuilt voice (Kore). The returned 24 kHz 16-bit PCM is wrapped in a WAV header on the backend and served as `audio/wav` |
+| Interviewer voice | ElevenLabs `POST /v1/text-to-speech/{ELEVENLABS_VOICE_ID}?output_format=mp3_44100_128` with `{ text, model_id: ELEVENLABS_MODEL_ID }` and the key in the `xi-api-key` header. Served to the browser as `audio/mpeg` |
 | Candidate speech input | Browser Web Speech API (pluggable `STTProvider` on the backend for a future server STT) |
 
-The configured voice is always used; there is no fallback voice. When `GEMINI_TTS_API_KEY` is missing,
-`GET /voice/status` reports why, `POST /voice/tts` returns `503 TTS_NOT_CONFIGURED`, and the
-interview continues in text. Key/model/voice errors mark voice unavailable for 10 minutes (with the
-real reason); 429, 5xx, timeouts and empty-audio responses are retried once. Each `/voice/tts`
-response carries `X-TTS-Latency-Ms`, `X-TTS-Cache` and `Server-Timing` headers, and every provider
-call is logged (`tts synthesized`) and recorded in `UsageLog` with its latency.
+The configured voice is always used; there is no fallback voice or provider. When
+`ELEVENLABS_API_KEY` or `ELEVENLABS_VOICE_ID` is missing, `GET /voice/status` reports why,
+`POST /voice/tts` returns `503 TTS_NOT_CONFIGURED`, and the interview continues in text.
+401 (invalid key, missing permission, `quota_exceeded`), 402 (`paid_plan_required`), 403, 404 and
+422 each get their own explanation and mark voice unavailable for 10 minutes, so a restricted voice
+is not requested for every question; 429, 5xx, timeouts and network errors are retried once. The
+"Retry voice" control (interview page) and the voice test always call ElevenLabs again. Each
+`/voice/tts` response carries `X-TTS-Latency-Ms`, `X-TTS-Cache` and `Server-Timing` headers, and
+every provider call is logged (`tts synthesized`) and recorded in `UsageLog` with its latency.
 
-`npm run verify:tts` (backend) makes real Gemini TTS calls, reports latency, validates the WAV and
-plays it to completion in headless Chrome/Edge. `npm run verify:tts -- --self-test` checks only the
-browser playback of the PCM→WAV conversion, without calling Gemini.
+`POST /voice/test` (any signed-in user, 5/min) checks the key (plan, quota), voice access and
+model through the ElevenLabs read endpoints, synthesises a fixed sentence and returns the
+diagnostics plus base64 audio, which Settings → Voice → "Test voice" plays.
+
+`npm run verify:tts` (backend) does the same checks from the CLI, synthesises sample lines,
+validates the MP3 and plays it to completion in headless Chrome/Edge.
+`npm run verify:tts -- --list-voices` lists the voices the account can see.
 
 `npm run verify:providers` (backend) makes one real call to each configured provider and
 prints the result. Integration is considered verified only after it passes.
@@ -106,7 +113,7 @@ src/
 │   │   ├── context.ts            builds the LLM context from persisted state
 │   │   └── orchestrator.ts       start / submitAnswer / complete — the only entry points
 │   ├── evaluation/               final evaluation + report generation
-│   ├── voice/                    TTSProvider (Gemini TTS), STTProvider (browser placeholder)
+│   ├── voice/                    TTSProvider (ElevenLabs), STTProvider (browser placeholder)
 │   ├── images/                   optional avatar generation (OpenRouter image model)
 │   ├── usage/                    usage logging + summaries
 │   └── settings/                 system_settings access with caching
@@ -152,7 +159,7 @@ counter unchanged → 502 { retryable: true }. Retrying the same key resumes fro
 ```
 
 `response` is byte-identical to the persisted interviewer message `content`, to what the API
-returns, to what the UI displays, and to the text sent to Gemini TTS.
+returns, to what the UI displays, and to the text sent to ElevenLabs TTS.
 
 ### 3.3 Adaptive policy (deterministic)
 
@@ -313,8 +320,9 @@ report = {
 ### Voice
 | Method | Path | Body | Response |
 |---|---|---|---|
-| GET | `/voice/status` | | `{ tts: { available, provider: 'gemini', model, voice, reason|null }, stt: { provider: 'browser', serverAvailable: false } }` |
+| GET | `/voice/status` | | `{ tts: { available, provider: 'elevenlabs', model, voice, reason|null }, stt: { provider: 'browser', serverAvailable: false } }` |
 | POST | `/voice/tts` | `{ sessionId, messageId }` | `audio/mpeg` — speech for the **stored** interviewer message (cached per message+voice) · `503 TTS_NOT_CONFIGURED` / `503 TTS_UNAVAILABLE` |
+| POST | `/voice/test` | | `{ ok, provider: 'elevenlabs', model, voice, checks: [{ name, ok, detail }], reason, audio: { base64, contentType, bytes, latencyMs } \| null }` — real ElevenLabs test with fixed text (5/min) |
 | POST | `/voice/transcribe` | | `501 STT_NOT_CONFIGURED` until a server STT provider is configured (the browser Web Speech API is used) |
 
 ### Images (optional)
