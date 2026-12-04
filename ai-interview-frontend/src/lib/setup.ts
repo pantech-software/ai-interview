@@ -21,6 +21,8 @@ export interface SetupForm {
   maxQuestions: string;
   background: string;
   title: string;
+  /** Webcam monitoring + recording (the server's PROCTORING_MODE can force it on or off). */
+  proctored: boolean;
 }
 
 export const LIMITS = { subject: 200, organization: 200, role: 200, background: 4000, title: 120 } as const;
@@ -42,6 +44,7 @@ export function initialSetupForm(
     maxQuestions: "",
     background: "",
     title: "",
+    proctored: true,
   };
 }
 
@@ -83,6 +86,7 @@ export function buildConfigInput(form: SetupForm): ConfigInput {
     language: form.language,
     mode: form.mode,
     durationMinutes: form.durationMinutes as DurationMinutes,
+    proctored: form.proctored,
   };
   const org = form.targetOrganization.trim();
   const role = form.role.trim();

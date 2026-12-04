@@ -6,6 +6,7 @@ import { initKV, kv } from './lib/kv.js';
 import { logger } from './lib/logger.js';
 import { resumeInterruptedEvaluations, waitForEvaluations } from './modules/evaluation/evaluation.service.js';
 import { initSocket } from './realtime/socket.js';
+import { startSweeper, waitForFinalizers } from './modules/proctoring/recording.service.js';
 
 async function main() {
   initKV(env.REDIS_URL);
@@ -19,6 +20,7 @@ async function main() {
     logger.info({ port: env.PORT, llm: 'openrouter', model: env.OPENROUTER_MODEL, tts: env.ELEVENLABS_API_KEY && env.ELEVENLABS_VOICE_ID ? `elevenlabs ${env.ELEVENLABS_MODEL_ID} (${env.ELEVENLABS_VOICE_ID})` : 'not configured', images: env.IMAGE_GENERATION_ENABLED ? env.OPENROUTER_IMAGE_MODEL : 'disabled' }, 'API listening');
   });
   await resumeInterruptedEvaluations();
+  const stopSweeper = startSweeper();
 
   let shuttingDown = false;
   const shutdown = async (signal: string) => {
@@ -26,8 +28,9 @@ async function main() {
     shuttingDown = true;
     logger.info({ signal }, 'shutting down');
     httpServer.close();
+    stopSweeper();
     await realtime.close();
-    await Promise.race([waitForEvaluations(), new Promise((r) => setTimeout(r, 15000))]);
+    await Promise.race([Promise.all([waitForEvaluations(), waitForFinalizers()]), new Promise((r) => setTimeout(r, 15000))]);
     await disconnectDB();
     await kv().close();
     process.exit(0);

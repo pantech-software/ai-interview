@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AppShell } from "@/components/AppShell";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { InterviewerAvatar, type AvatarState } from "@/components/interview/InterviewerAvatar";
@@ -12,6 +12,9 @@ import { CoverageList } from "@/components/interview/InterviewProgress";
 import { RoomStatusBar } from "@/components/interview/RoomStatusBar";
 import { Transcript } from "@/components/interview/Transcript";
 import { Waveform } from "@/components/interview/Waveform";
+import { ProctoringAlertBanner, ProctoringGate, ProctoringPanel } from "@/components/proctoring/ProctoringUI";
+import { useProctorState, useProctoringController } from "@/hooks/useProctoring";
+import { proctoringApi } from "@/lib/proctoring/api";
 import { Alert, Badge, Button, Card, Select, Spinner, Textarea, cn } from "@/components/ui";
 import { qk, useAvatarUrl, useSessionDetail, useVoiceStatus } from "@/hooks/queries";
 import { useConversation } from "@/hooks/useConversation";
@@ -108,6 +111,17 @@ function LiveInterview({ id }: { id: string }) {
   const language = session?.config.language ?? "en";
   const recognitionLang = speechLocaleFor(language, speechLocales[language]);
 
+  // ---- Proctoring (webcam monitoring + recording, only for proctored sessions) --------------
+  const proctored = !!session?.config.proctored;
+  const proctoringConfig = useQuery({ queryKey: ["proctoring-config"], queryFn: proctoringApi.config, enabled: proctored, staleTime: 10 * 60_000 });
+  const proctoringStatus = useQuery({ queryKey: ["proctoring", id], queryFn: () => proctoringApi.status(id), enabled: proctored });
+  const proctor = useProctoringController(id, proctored);
+  const proctorState = useProctorState(proctor);
+  // True once the candidate consented (this page) and turned the camera on: the interview may start.
+  const [proctoringReady, setProctoringReady] = useState(false);
+  const [gateBusy, setGateBusy] = useState(false);
+  const [gateError, setGateError] = useState<string | null>(null);
+
   const applyDetail = useCallback(
     (update: { session?: SessionDetail["session"]; messages?: Message[] }) => {
       qc.setQueryData<SessionDetail | undefined>(qk.session(id), (prev) => mergeSessionDetail(prev, update));
@@ -130,11 +144,22 @@ function LiveInterview({ id }: { id: string }) {
   const status = session?.status;
   const startMutate = start.mutate;
   useEffect(() => {
-    if (status === "created" && !startRequested.current) {
+    if (status === "created" && !startRequested.current && (!proctored || proctoringReady)) {
       startRequested.current = true;
       startMutate();
     }
-  }, [status, startMutate]);
+  }, [status, startMutate, proctored, proctoringReady]);
+
+  // Monitoring + recording begin once the interview is actually in progress (after consent).
+  const monitoring = proctorState?.monitoring ?? false;
+  useEffect(() => {
+    if (proctor && proctoringReady && status === "in_progress" && !monitoring) void proctor.beginMonitoring();
+  }, [proctor, proctoringReady, status, monitoring]);
+  // The interview ended: stop recording (queued uploads keep draining while the page is open).
+  const sessionFinished = !!session && isSessionFinished(session);
+  useEffect(() => {
+    if (proctor && sessionFinished && monitoring) void proctor.stop("interview_ended");
+  }, [proctor, sessionFinished, monitoring]);
 
   // ---- Complete (candidate ends) --------------------------------------------------
   const end = useMutation({
@@ -182,7 +207,8 @@ function LiveInterview({ id }: { id: string }) {
   const conv = useConversation({
     id,
     loaded: !!detail.data,
-    ready: !voiceMode || ready,
+    // A proctored interview does not speak or listen until the candidate passed the consent gate.
+    ready: (!voiceMode || ready) && (!proctored || proctoringReady),
     session,
     messages,
     currentQuestion,
@@ -257,6 +283,26 @@ function LiveInterview({ id }: { id: string }) {
     setReady(true);
   };
 
+  /** Consent (first time) → voice gesture → interview may start / resume with monitoring. */
+  const acceptProctoring = async () => {
+    setGateBusy(true);
+    setGateError(null);
+    try {
+      if (!proctoringStatus.data?.consent) {
+        const version = proctoringConfig.data?.consentVersion;
+        if (!version) throw new Error("The consent text has not loaded yet. Try again in a moment.");
+        await proctoringApi.consent(id, version);
+        void proctoringStatus.refetch();
+      }
+      if (voiceMode && !ready) await startVoice();
+      setProctoringReady(true);
+    } catch (err) {
+      setGateError(errorMessage(err, "Could not record your consent. Check your connection and try again."));
+    } finally {
+      setGateBusy(false);
+    }
+  };
+
   const switchMode = (mode: "voice" | "text") => {
     if (mode === "text") {
       capture.cancel();
@@ -280,6 +326,38 @@ function LiveInterview({ id }: { id: string }) {
   }
   if (detail.isError || !session) {
     return <Alert>{errorMessage(detail.error, "Could not load this interview.")}</Alert>;
+  }
+
+  const needsProctoringGate =
+    proctored && !proctoringReady && (session.status === "created" || session.status === "in_progress");
+  if (needsProctoringGate) {
+    return (
+      <div className="mx-auto flex max-w-3xl flex-col gap-4">
+        <Card className="flex flex-wrap items-center gap-2 p-4">
+          <h1 className="mr-auto truncate text-base font-semibold sm:text-lg">{session.config.title || session.config.subject}</h1>
+          <Badge>{typeLabel(session.config.interviewType)}</Badge>
+          <Badge>Proctored</Badge>
+        </Card>
+        {proctoringConfig.isError || proctoringStatus.isError ? (
+          <Alert>{errorMessage(proctoringConfig.error ?? proctoringStatus.error, "Could not load the monitoring settings.")}</Alert>
+        ) : !proctor || !proctoringConfig.data || !proctoringStatus.data ? (
+          <p className="p-6 text-sm text-muted">
+            <Spinner className="mr-2" /> Preparing monitoring…
+          </p>
+        ) : (
+          <ProctoringGate
+            ctrl={proctor}
+            state={proctorState}
+            disclosures={proctoringConfig.data.disclosures}
+            retentionDays={proctoringConfig.data.retentionDays}
+            resume={!!proctoringStatus.data.consent}
+            busy={gateBusy}
+            error={gateError}
+            onAccept={() => void acceptProctoring()}
+          />
+        )}
+      </div>
+    );
   }
 
   const waiting = isWaiting(phase) || start.isPending;
@@ -311,6 +389,7 @@ function LiveInterview({ id }: { id: string }) {
           <Badge>{humanize(session.config.difficulty)}</Badge>
           <Badge>{languageLabel[session.config.language] ?? session.config.language}</Badge>
           <Badge>{voiceMode ? "Voice mode" : "Text mode"}</Badge>
+          {proctored && <Badge className="border-danger/40 text-danger">Proctored</Badge>}
           {inProgress && (
             <Button variant="secondary" className="px-3 py-1.5" onClick={() => setConfirmEnd(true)} disabled={isWaiting(phase)}>
               End interview
@@ -321,6 +400,7 @@ function LiveInterview({ id }: { id: string }) {
       </Card>
 
       {offline && <Alert tone="warning">{network.detail}</Alert>}
+      {proctored && proctorState && <ProctoringAlertBanner alerts={proctorState.alerts} />}
 
       <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_360px]">
         <div className="flex min-w-0 flex-col gap-4">
@@ -593,6 +673,12 @@ function LiveInterview({ id }: { id: string }) {
                 {session.status === "completed" ? "Interview complete" : "Interview ended early"}
               </h2>
               <p className="text-sm text-muted">{evaluationLabel[session.evaluationStatus]}.</p>
+              {proctored && (proctorState?.upload.pending ?? 0) > 0 && (
+                <p className="text-sm text-warning" role="status">
+                  Uploading your interview recording ({proctorState!.upload.pending} item(s) left). Please keep this page open
+                  until it finishes. If you close it, the upload resumes the next time you open this interview.
+                </p>
+              )}
               <Link
                 href={`/interviews/${id}/report`}
                 className="mt-2 inline-flex rounded-lg bg-accent px-4 py-2 text-sm font-medium text-accent-fg"
@@ -644,6 +730,7 @@ function LiveInterview({ id }: { id: string }) {
 
         {/* Transcript + coverage */}
         <aside className="flex min-w-0 flex-col gap-4">
+          {proctored && proctor && proctorState && <ProctoringPanel ctrl={proctor} state={proctorState} />}
           <Card className="p-4">
             <p className="mb-2 text-xs font-medium uppercase tracking-wide text-muted">Topics</p>
             {session.coverage.length ? (

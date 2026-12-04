@@ -92,6 +92,43 @@ const EnvSchema = z.object({
         return false;
       }
     }, 'Must be a valid IANA time zone, e.g. UTC or Asia/Kolkata'),
+
+  // ---- Proctoring (webcam monitoring + interview recording) ----
+  /**
+   * off: no proctoring anywhere. optional: the candidate's setup chooses (default on in the UI).
+   * required: every new interview session is proctored.
+   */
+  PROCTORING_MODE: z.enum(['off', 'optional', 'required']).default('optional'),
+  /** Bumped whenever the consent text changes; the accepted version is stored with the consent. */
+  PROCTORING_CONSENT_VERSION: z.string().trim().min(1).default('2026-12-01'),
+  /** local: files under RECORDING_LOCAL_DIR (never served statically). s3: any S3-compatible bucket. */
+  RECORDING_STORAGE_DRIVER: z.enum(['local', 's3']).default('local'),
+  RECORDING_LOCAL_DIR: z.string().trim().min(1).default('./storage/recordings'),
+  S3_BUCKET: optionalString,
+  S3_REGION: z.string().trim().default('us-east-1'),
+  /** For R2 / MinIO / other S3-compatible stores. Empty = AWS. */
+  S3_ENDPOINT: optionalString,
+  S3_ACCESS_KEY_ID: optionalString,
+  S3_SECRET_ACCESS_KEY: optionalString,
+  S3_FORCE_PATH_STYLE: bool.default(false),
+  /** Prefix for every object key (lets one bucket hold several environments). */
+  S3_KEY_PREFIX: z.string().trim().default('proctoring/'),
+  /** HMAC secret for short-lived media access tokens. Required in production. */
+  MEDIA_SIGNING_SECRET: optionalString,
+  /** Lifetime of a signed recording / snapshot URL. */
+  RECORDING_SIGNED_URL_TTL_SECONDS: z.coerce.number().int().min(30).max(3600).default(600),
+  RECORDING_MAX_CHUNK_BYTES: z.coerce.number().int().positive().default(16 * 1024 * 1024),
+  RECORDING_MAX_SNAPSHOT_BYTES: z.coerce.number().int().positive().default(1024 * 1024),
+  /** A segment that receives no chunk for this long is finalized with what arrived (browser closed). */
+  RECORDING_STALE_SEGMENT_MINUTES: z.coerce.number().int().positive().default(15),
+  /** Video, chunks and snapshots are deleted this many days after the interview (alert metadata, notes and the access log are kept). 0 = keep. */
+  RECORDING_RETENTION_DAYS: z.coerce.number().int().min(0).default(90),
+  /** Background sweeper interval (stale segments, retention). 0 disables it. */
+  PROCTORING_SWEEP_INTERVAL_SECONDS: z.coerce.number().int().min(0).default(60),
+  /** ffmpeg binary used to remux recordings so they are seekable. Empty = ffmpeg-static if installed, else PATH. */
+  FFMPEG_PATH: optionalString,
+  /** Max proctoring events a single session may record per minute (spam guard). */
+  PROCTORING_EVENT_RATE_PER_MINUTE: z.coerce.number().int().positive().default(30),
 });
 
 export type Env = z.infer<typeof EnvSchema>;
@@ -117,6 +154,12 @@ function load(): Env {
       throw new Error('JWT secrets must be set in production');
     }
     if (!e.OPENROUTER_API_KEY) throw new Error('OPENROUTER_API_KEY is required in production');
+    if (e.PROCTORING_MODE !== 'off' && (!e.MEDIA_SIGNING_SECRET || e.MEDIA_SIGNING_SECRET.length < 32)) {
+      throw new Error('MEDIA_SIGNING_SECRET (at least 32 characters) is required in production when proctoring is enabled');
+    }
+  }
+  if (e.RECORDING_STORAGE_DRIVER === 's3' && !e.S3_BUCKET) {
+    throw new Error('S3_BUCKET is required when RECORDING_STORAGE_DRIVER=s3');
   }
   // A localhost Redis URL copied from a local .env can never work on a hosted deploy (the
   // container has no Redis): it only produces endless reconnect errors. Fall back to the

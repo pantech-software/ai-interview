@@ -21,6 +21,8 @@ export const ConfigFields = {
   durationMinutes: { type: Number, required: true, min: 10, max: 30, validate: { validator: (v: number) => [10, 15, 30].includes(v), message: 'durationMinutes must be 10, 15 or 30' } },
   maxQuestions: { type: Number, required: true, min: 3, max: 20 },
   background: { type: String, trim: true, maxlength: 4000, default: '' },
+  /** Webcam monitoring + recording (requires the candidate's consent before the interview starts). */
+  proctored: { type: Boolean, default: false },
 } as const;
 
 const InterviewConfigSchema = new Schema(
@@ -47,6 +49,7 @@ type ConfigLike = {
   durationMinutes: number;
   maxQuestions: number;
   background?: string | null;
+  proctored?: boolean | null;
 };
 
 /** Plain config snapshot (used for API responses and session snapshots). */
@@ -63,6 +66,7 @@ export function configSnapshot(c: ConfigLike) {
     durationMinutes: c.durationMinutes,
     maxQuestions: c.maxQuestions,
     background: c.background ?? '',
+    proctored: !!c.proctored,
   };
 }
 

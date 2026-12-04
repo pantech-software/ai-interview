@@ -16,6 +16,8 @@ const NAV = [
   { href: "/profile", label: "Profile" },
   { href: "/settings", label: "Settings" },
 ];
+/** Shown only to reviewer/admin accounts; the API enforces the same roles. */
+const REVIEW_NAV = [{ href: "/review", label: "Proctoring review" }];
 
 export function useLogout() {
   const router = useRouter();
@@ -82,7 +84,7 @@ export function AppShell({ children, wide, bare }: { children: ReactNode; wide?:
             Interview Studio
           </Link>
           <nav aria-label="Main" className="flex flex-wrap gap-1">
-            {NAV.map((n) => {
+            {[...NAV, ...(user?.role === "reviewer" || user?.role === "admin" ? REVIEW_NAV : [])].map((n) => {
               const active = pathname === n.href || pathname.startsWith(`${n.href}/`);
               return (
                 <Link

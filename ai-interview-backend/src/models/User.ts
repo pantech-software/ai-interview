@@ -21,12 +21,22 @@ const PreferencesSchema = new Schema(
   { _id: false },
 );
 
+/**
+ * candidate: takes interviews (every self-registered and guest account).
+ * reviewer: HR: may review proctoring recordings and alerts of all candidates.
+ * admin: reviewer + manages roles and may delete recordings.
+ * Roles are granted only by an admin (or the `user:role` CLI), never by self-registration.
+ */
+export const USER_ROLES = ['candidate', 'reviewer', 'admin'] as const;
+export type UserRole = (typeof USER_ROLES)[number];
+
 const UserSchema = new Schema(
   {
     name: { type: String, required: true, trim: true, maxlength: 100 },
     email: { type: String, lowercase: true, trim: true, default: undefined },
     passwordHash: { type: String, default: null, select: false },
     isGuest: { type: Boolean, default: false },
+    role: { type: String, enum: USER_ROLES, default: 'candidate' },
     preferences: { type: PreferencesSchema, default: () => ({}) },
     refreshSessions: { type: [RefreshSessionSchema], default: [], select: false },
     /** Optional generated interviewer avatar (OPENROUTER_IMAGE_MODEL). Loaded only on demand. */
@@ -52,6 +62,7 @@ export function serializeUser(u: UserDoc) {
     name: u.name,
     email: u.email ?? null,
     isGuest: u.isGuest,
+    role: (u.role ?? 'candidate') as UserRole,
     hasAvatar: !!u.avatarUpdatedAt,
     preferences: {
       language: u.preferences?.language ?? 'en',

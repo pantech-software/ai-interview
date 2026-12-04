@@ -40,3 +40,6 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# Self-hosted MediaPipe runtime + models (provisioned by scripts/setup-proctoring-assets.mjs)
+/public/mediapipe/

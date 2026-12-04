@@ -7,6 +7,7 @@ portal database. A user can start an interview without selecting or connecting a
 ```
 ainterview/
 ├── ARCHITECTURE.md          ← this file (single source of truth for the API contract)
+├── PROCTORING.md            ← proctored interviews: detection, recording, storage, privacy, limits
 ├── README.md                ← installation, local development, deployment
 ├── docker-compose.yml       ← MongoDB (single-node replica set) + Redis for local dev
 ├── ai-interview-backend/    ← Node.js + Express + TypeScript + Mongoose + Redis + Socket.IO
@@ -336,6 +337,43 @@ report = {
 ### Usage
 | GET | `/usage` | | `{ usage: { totals: { calls, failures, promptTokens, completionTokens, totalTokens, ttsCharacters, images }, byOperation: [...] } }` |
 
+### Proctoring
+How it works, thresholds and limitations: [PROCTORING.md](PROCTORING.md). Candidate routes act only
+on the caller's own session (`404` otherwise). The server assigns severity from the alert type.
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/proctoring/config` | | `{ config: { mode, consentVersion, retentionDays, disclosures[] } }` |
+| GET | `/proctoring/sessions/:id` | | own status only: `{ proctoring: { proctored, consent, counts, segments[] } }` (no media) |
+| POST | `/proctoring/sessions/:id/consent` | `{ accepted: true, consentVersion }` | `201 { consent: { acceptedAt, version } }` |
+| POST | `/proctoring/sessions/:id/client` | `{ faceModel?, objectModel? }` | `204` (models loaded on the device) |
+| POST | `/proctoring/sessions/:id/segments` | `{ mimeType, startedAt, width?, height?, hasAudio }` | `201 { segment: { id, index, status } }`; `409 RECORDING_NOT_ACTIVE` unless the interview is in progress |
+| PUT | `/proctoring/sessions/:id/segments/:segmentId/chunks/:seq` | raw bytes; `X-Chunk-End-Offset-Ms` | `201` / `200` duplicate (idempotent by SHA-256); `409` different bytes; `413` |
+| POST | `/proctoring/sessions/:id/segments/:segmentId/complete` | `{ expectedChunks, durationMs?, endedAt?, reason? }` | `{ segment }`; assembly and ffmpeg remux run in the background |
+| POST | `/proctoring/sessions/:id/events` | `{ clientEventId, type, startedAt, endedAt?, durationMs?, confidence?, details?, segmentId?, videoOffsetMs? }` | `201` new / `200` same episode updated: `{ event, escalation }`; `429` rate cap |
+| PUT | `/proctoring/sessions/:id/events/:clientEventId/snapshot` | JPEG bytes; `X-Captured-At` | `201` (one per alert, never overwritten) |
+| GET | `/proctoring/media/:token` | | signed short-lived media stream with HTTP Range (`206`), no bearer token; `401 MEDIA_TOKEN_INVALID`; `410` deleted |
+
+`POST /interviews/sessions` accepts `config.proctored` (applied through `PROCTORING_MODE`).
+`POST /interviews/sessions/:id/start` returns `409 PROCTORING_CONSENT_REQUIRED` for a proctored
+session without consent.
+
+Review: `reviewer` or `admin`. The role is checked in the database on every request, and every
+access is logged.
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/review/sessions` | query `q, from, to, status=finished\|all, severity, reviewStatus, page, limit` | `{ total, page, limit, items[] }` |
+| GET | `/review/sessions/:id` | | session, candidate, segments (no storage keys), events, notes, access log |
+| POST | `/review/sessions/:id/media` | | `{ expiresAt, segments[{ id, url, ... }], snapshots: { [eventId]: url } }`, signed URLs valid `RECORDING_SIGNED_URL_TTL_SECONDS` |
+| PATCH | `/review/sessions/:id` | `{ reviewStatus: pending\|in_review\|reviewed }` | |
+| POST | `/review/sessions/:id/notes` | `{ text, eventId? }` | `201 { note }` |
+| GET | `/review/sessions/:id/export` | query `format=json\|csv` | file download (includes the human-review disclaimer) |
+| PATCH | `/review/events/:eventId` | `{ status: pending\|reviewed\|confirmed\|dismissed, note? }` | `{ event }` with review history |
+| DELETE | `/review/sessions/:id/media` | | admin only; `204` |
+| GET | `/admin/users` | query `q` | admin only: `{ users }` (registered accounts, max 50) |
+| PATCH | `/admin/users/:userId/role` | `{ role: candidate\|reviewer\|admin }` | admin only, not your own role: `{ user }` |
+
 ### Socket.IO
 Handshake `auth: { token: accessToken }`.
 
@@ -366,6 +404,7 @@ src/
 │   ├── interviews/[id]/        live interview room
 │   ├── interviews/[id]/report/ interview result
 │   ├── history/
+│   ├── review/                 proctoring review (reviewer/admin): list, [id] player + alerts, users (roles)
 │   ├── profile/
 │   └── settings/
 ├── lib/api.ts                  typed endpoint functions (mirrors §4)
@@ -374,6 +413,7 @@ src/
 ├── lib/socket.ts               Socket.IO client
 ├── stores/                     Zustand: auth, interview UI state
 ├── hooks/                      TanStack Query hooks, useSpeechRecognition, useVoicePlayback, useNetworkStatus
+├── lib/proctoring/             detector (MediaPipe), rules (alert episodes), recorder, upload queue (IndexedDB), controller, timeline
 └── components/                 UI building blocks (interview/: avatar, waveform, transcript, controls)
 ```
 
@@ -401,5 +441,14 @@ Live interview rules:
 | `interview_reports` | final evaluations | `sessionId` unique |
 | `usage_logs` | every LLM / TTS / image call: tokens, characters, latency, outcome | `userId, createdAt`; `sessionId` |
 | `system_settings` | runtime flags (e.g. `evaluation.allowIncomplete`) | `key` unique |
+| `proctoring_sessions` | consent (version, time), client models, alert counts, review status, retention date | `sessionId` unique; `retainUntil` partial |
+| `recording_segments` | one per continuous recording: mime type, chunk counts, missing chunks, status, storage key, seekable | `sessionId, index` unique; `status, lastChunkAt` |
+| `recording_chunks` | uploaded chunk metadata (bytes in object storage until assembly) | `segmentId, seq` unique |
+| `proctoring_events` | alerts: type, server severity, source, confidence, occurrence, segment + offset, snapshot ref, review status + history | `sessionId, clientEventId` unique; `sessionId, startedAt` |
+| `proctoring_review_notes` | reviewer notes | `sessionId, createdAt` |
+| `recording_access_logs` | who viewed, streamed, exported, reviewed or deleted what, and when | `sessionId, createdAt` |
+
+Recording video and evidence snapshots are never stored in MongoDB. They live in object storage
+(`RECORDING_STORAGE_DRIVER`). `users.role` is `candidate` (default), `reviewer` or `admin`.
 
 MongoDB must run as a replica set (transactions are used for turn commits).

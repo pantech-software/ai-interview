@@ -5,11 +5,14 @@ import mongoose from 'mongoose';
 import { AppError, Errors } from '../lib/errors.js';
 import { kv } from '../lib/kv.js';
 import { logger } from '../lib/logger.js';
+import { User, type UserRole } from '../models/User.js';
 import { verifyAccessToken } from '../modules/auth/tokens.js';
 
 export interface AuthContext {
   userId: string;
   isGuest: boolean;
+  /** Set by requireRole() from the database (never trusted from the token). */
+  role?: UserRole;
 }
 
 declare global {
@@ -59,6 +62,28 @@ export function auth(req: Request): AuthContext {
   return req.auth;
 }
 
+/**
+ * Requires an authenticated, non-guest user whose CURRENT role (read from the database on every
+ * request, not from the token) is one of `roles`. A demoted reviewer loses access immediately.
+ * Run after requireAuth.
+ */
+export function requireRole(...roles: UserRole[]): RequestHandler {
+  return async (req, _res, next) => {
+    try {
+      const a = req.auth;
+      if (!a) return next(Errors.unauthorized());
+      if (a.isGuest) return next(Errors.forbidden());
+      const user = await User.findById(a.userId).select('role isGuest').lean();
+      const role = (user?.role ?? 'candidate') as UserRole;
+      if (!user || user.isGuest || !roles.includes(role)) return next(Errors.forbidden());
+      a.role = role;
+      next();
+    } catch (err) {
+      next(err);
+    }
+  };
+}
+
 export function parse<S extends ZodType>(schema: S, data: unknown): z.infer<S> {
   const result = schema.safeParse(data);
   if (!result.success) {
@@ -75,8 +100,11 @@ export function rateLimit(opts: {
   max: number;
   windowSeconds: number;
   key?: (req: Request) => string;
+  /** Requests for which this limiter does not count (they have their own limiter). */
+  skip?: (req: Request) => boolean;
 }): RequestHandler {
   return async (req, res, next) => {
+    if (opts.skip?.(req)) return next();
     try {
       const subject = opts.key?.(req) ?? req.auth?.userId ?? req.ip ?? 'unknown';
       const bucket = Math.floor(Date.now() / 1000 / opts.windowSeconds);
@@ -112,6 +140,8 @@ export function errorHandler(err: unknown, req: Request, res: Response, _next: N
     appErr = Errors.validation(Object.values(err.errors).map((e) => ({ path: e.path, message: e.message })));
   } else if (typeof err === 'object' && err && (err as { type?: string }).type === 'entity.parse.failed') {
     appErr = Errors.validation(null, 'Malformed JSON body');
+  } else if (typeof err === 'object' && err && (err as { type?: string }).type === 'entity.too.large') {
+    appErr = new AppError(413, 'PAYLOAD_TOO_LARGE', 'Request body is too large');
   } else if (typeof err === 'object' && err && (err as { code?: number }).code === 11000) {
     appErr = new AppError(409, 'CONFLICT', 'Duplicate resource');
   } else {

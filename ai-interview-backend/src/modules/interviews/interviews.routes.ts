@@ -31,6 +31,7 @@ import * as orchestrator from '../engine/orchestrator.js';
 import { getReport, requestEvaluation } from '../evaluation/evaluation.service.js';
 import { getQuota, reserveInterviewSlot } from '../quota/quota.service.js';
 import { MAX_ANSWER_CHARS } from '../voice/transcript.js';
+import { hasConsent, resolveProctored } from '../proctoring/recording.service.js';
 
 const optionalText = (max: number) => z.string().trim().max(max).optional().default('');
 
@@ -50,6 +51,7 @@ export const ConfigInputSchema = z
       .refine((d) => (DURATIONS as readonly number[]).includes(d), `Duration must be one of ${DURATIONS.join(', ')} minutes`),
     maxQuestions: z.coerce.number().int().min(QUESTION_LIMIT.min).max(QUESTION_LIMIT.max).optional(),
     background: optionalText(4000),
+    proctored: z.boolean().optional(),
   })
   .strict()
   .transform((c) => ({ ...c, maxQuestions: c.maxQuestions ?? defaultMaxQuestions(c.durationMinutes) }));
@@ -192,6 +194,8 @@ interviewsRouter.post('/sessions', async (req, res) => {
   } else {
     config = configSnapshot(body.config);
   }
+  // PROCTORING_MODE decides (off: never, required: always, optional: as the setup asked).
+  config = { ...config, proctored: resolveProctored(config.proctored) };
 
   let release: () => Promise<void>;
   try {
@@ -241,6 +245,11 @@ interviewsRouter.get('/sessions/:id', async (req, res) => {
 });
 
 interviewsRouter.post('/sessions/:id/start', turnLimiter, async (req, res) => {
+  // A proctored interview starts only after the candidate consented to monitoring and recording.
+  const owned = await orchestrator.loadOwnedSession(auth(req).userId, sessionId(req));
+  if (owned.config.proctored && owned.status === 'created' && !(await hasConsent(owned._id))) {
+    throw new AppError(409, 'PROCTORING_CONSENT_REQUIRED', 'Consent to webcam monitoring and recording is required before this interview starts');
+  }
   res.json(await orchestrator.startInterview(auth(req).userId, sessionId(req), idempotencyKey(req)));
 });
 

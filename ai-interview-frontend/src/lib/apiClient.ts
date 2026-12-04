@@ -58,6 +58,10 @@ export function toApiError(status: number, body: unknown): ApiError {
 export interface RequestOptions {
   method?: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
   body?: unknown;
+  /** Binary body sent as-is (recording chunks, snapshots); takes precedence over `body`. */
+  rawBody?: Blob | ArrayBuffer;
+  /** Content-Type for `rawBody` (default application/octet-stream). */
+  rawContentType?: string;
   headers?: Record<string, string>;
   /** Attach bearer token (default true). */
   auth?: boolean;
@@ -124,7 +128,10 @@ export class ApiClient {
       ...opts.headers,
     };
     let body: BodyInit | undefined;
-    if (opts.body !== undefined) {
+    if (opts.rawBody !== undefined) {
+      headers["Content-Type"] = opts.rawContentType ?? "application/octet-stream";
+      body = opts.rawBody;
+    } else if (opts.body !== undefined) {
       headers["Content-Type"] = "application/json";
       body = JSON.stringify(opts.body);
     }

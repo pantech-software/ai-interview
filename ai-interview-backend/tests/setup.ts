@@ -7,6 +7,7 @@ import { clearSettingsCache } from '../src/modules/settings/settings.service.js'
 import { clearSpeechCache } from '../src/modules/voice/voice.service.js';
 import { setTTSProvider } from '../src/modules/voice/tts.js';
 import { setImageGenerator } from '../src/modules/images/images.service.js';
+import { waitForFinalizers } from '../src/modules/proctoring/recording.service.js';
 
 beforeAll(async () => {
   const base = inject('mongoUri');
@@ -20,6 +21,7 @@ beforeAll(async () => {
 
 afterEach(async () => {
   await waitForEvaluations();
+  await waitForFinalizers();
   await Promise.all(Object.values(mongoose.connection.collections).map((c) => c.deleteMany({})));
   setLLMProvider(null);
   setTTSProvider(undefined);

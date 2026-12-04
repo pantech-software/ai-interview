@@ -66,6 +66,7 @@ describe("interview setup form", () => {
       language: "en",
       mode: "voice", // voice-first: voice is the default interview mode
       durationMinutes: 15,
+      proctored: true, // monitored + recorded by default (after the candidate's consent)
     });
     expect(Object.keys(c).some((k) => /application/i.test(k))).toBe(false);
   });

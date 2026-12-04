@@ -49,3 +49,6 @@ Desktop.ini
 
 # Deployment
 .vercel
+
+# Proctoring recordings and evidence (personal data; local storage driver)
+ai-interview-backend/storage/

@@ -15,6 +15,8 @@ export interface User {
   name: string;
   email: string | null;
   isGuest: boolean;
+  /** candidate takes interviews; reviewer/admin may review proctoring recordings. */
+  role: "candidate" | "reviewer" | "admin";
   hasAvatar: boolean;
   preferences: UserPreferences;
   createdAt: string;
@@ -48,6 +50,8 @@ export interface ConfigInput {
   durationMinutes: DurationMinutes;
   maxQuestions?: number;
   background?: string;
+  /** Webcam monitoring + recording, after the candidate's consent. */
+  proctored?: boolean;
 }
 
 /** Resolved configuration (saved setup or session snapshot). */
@@ -63,6 +67,8 @@ export interface ConfigSnapshot {
   durationMinutes: number;
   maxQuestions: number;
   background: string;
+  /** Webcam monitoring + recording (absent on sessions created before proctoring existed). */
+  proctored?: boolean;
 }
 
 export interface InterviewConfig extends ConfigSnapshot {

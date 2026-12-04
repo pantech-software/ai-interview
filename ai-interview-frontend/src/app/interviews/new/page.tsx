@@ -17,6 +17,7 @@ import { LIMITS, buildConfigInput, defaultQuestionsFor, initialSetupForm, valida
 import type { InterviewOptions } from "@/lib/types";
 import { useAuthStore } from "@/stores/auth";
 import { newIdempotencyKey } from "@/stores/interview";
+import { proctoringApi } from "@/lib/proctoring/api";
 
 function Segmented<V extends string | number>({
   label,
@@ -131,6 +132,8 @@ function SetupFormView({ options }: { options: InterviewOptions }) {
   });
   const limitReached = quota.data ? quota.data.remaining <= 0 : false;
   const ttsUnavailable = voice.data ? !voice.data.tts.available : false;
+  const proctoringConfig = useQuery({ queryKey: ["proctoring-config"], queryFn: proctoringApi.config, staleTime: 10 * 60_000 });
+  const proctoringMode = proctoringConfig.data?.mode ?? "off";
 
   const clientErrors = validateSetup(form, options);
   const serverErrors = fieldErrors(create.error);
@@ -243,6 +246,27 @@ function SetupFormView({ options }: { options: InterviewOptions }) {
             </p>
           )}
         </div>
+        {proctoringMode !== "off" && (
+          <div className="flex flex-col gap-1.5" data-testid="proctoring-option">
+            <label className="flex items-center gap-2 text-sm font-medium">
+              <input
+                type="checkbox"
+                checked={proctoringMode === "required" || form.proctored}
+                disabled={proctoringMode === "required"}
+                onChange={(e) => set("proctored", e.target.checked)}
+              />
+              Proctored interview (webcam monitoring and recording)
+            </label>
+            <p className="text-xs text-muted">
+              {proctoringMode === "required"
+                ? "All interviews are proctored. "
+                : ""}
+              Before the interview starts you will be asked to consent. Your camera and microphone are recorded, and
+              your browser checks the video on-device for a missing face, other people, or a phone or screen in view.
+              Alerts are reviewed by a person.
+            </p>
+          </div>
+        )}
         <div className="flex flex-col gap-1.5">
           <span className="text-sm font-medium">Duration</span>
           <Segmented
